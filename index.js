@@ -7355,13 +7355,26 @@ async function catMix(c, slot = 0) {
   const pls = await neTopPlaylists(c.cat, 12);
   if (!pls.length) return [];
   const picked = [];
-  for (let k = 0; k < 2; k++) {
-    const pl = pls[Math.floor(rnd() * pls.length)];
-    if (!pl) continue;
-    try {
-      const d = await nePlaylistTracks(pl.id.slice(4), 40);
-      for (const t of d.tracks) picked.push(t);
-    } catch {}
+  const usedPl = new Set();
+  /* 每次拉一个新歌单（不重复抽同一个，否则两个歌单里一半是同一批热歌）。 */
+  const pullPlaylist = async () => {
+    for (let tries = 0; tries < 6; tries++) {
+      const pl = pls[Math.floor(rnd() * pls.length)];
+      if (!pl || usedPl.has(pl.id)) continue;
+      usedPl.add(pl.id);
+      try {
+        const d = await nePlaylistTracks(pl.id.slice(4), 40);
+        for (const t of d.tracks) picked.push(t);
+      } catch {}
+      return;
+    }
+  };
+  await pullPlaylist();
+  await pullPlaylist();
+  /* 热歌单互相转载同一批歌，去重后经常只剩个位数 —— 太少就再补一个歌单，
+     不然「华语精选」点进去只有四五首。 */
+  for (let guard = 0; guard < 2 && dedupeSongs(picked).length < 12; guard++) {
+    await pullPlaylist();
   }
   if (picked.length < 6) return dedupeSongs(playableOnly(picked));
 
