@@ -96,11 +96,14 @@ async function fetchText(url, opts = {}) {
      实测（2026-11-08）：某个电台/平台的接口会接受 TCP 连接但**永不返回数据**，
      没有超时的 fetch 会一直挂着 —— 表现是「点歌一直转圈」「播客页卡死」
      「测试脚本跑 4 分钟无输出」。一个挂住的请求能把整条链路拖死。
-     20 秒兜底；调用方自己传了 signal 就用调用方的。 */
+     20 秒兜底；调用方自己传了 signal 就用调用方的。
+     ⚠️ 取流期间（stream() 里）这个 20 秒会被夹到「剩余预算」，见下面的「取流预算」段。
+        预算已经耗尽时直接抛错，连请求都不发 —— 否则一级兜底能无限续命。 */
+  assertBudget("fetchText");
   const res = await fetch(url, {
     headers: { "User-Agent": ua, ...(opts.headers || {}) },
     ...opts,
-    signal: opts.signal || AbortSignal.timeout(20000),
+    signal: opts.signal || AbortSignal.timeout(budgetClamp(20000)),
   });
   const text = await res.text();
   return { res, text };
@@ -895,9 +898,13 @@ function detectAudio(bytes) {
        而直播流（icecast / 网络电台）是无限的，Range 常被忽略返回整条流，
        那样会一直挂到超时。改成读满 36KB 就 cancel，立刻能判断格式。 */
 async function checkAudioUrl(url, timeoutMs = 6000) {
+  /* ⚠️ 预算耗尽时**不能**走下面那个「探测失败就放行」的分支 ——
+     那会把一个根本没验过的 URL 当成可播交出去，用户听到的是坏链接。
+     这里直接判不可用，让上层候选循环立刻结束、把时间让给下一级兜底。 */
+  if (budgetLeft() <= 0) return { ok: false, fmt: "unknown", why: "取流预算耗尽" };
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const timer = setTimeout(() => ctrl.abort(), budgetClamp(timeoutMs));
     const res = await fetch(url, {
       headers: { Range: "bytes=0-8191" },
       signal: ctrl.signal,
@@ -914,7 +921,7 @@ async function checkAudioUrl(url, timeoutMs = 6000) {
     }
     const chunks = [];
     let total = 0;
-    const deadline = Date.now() + 4000;
+    const deadline = Date.now() + budgetClamp(4000);
     while (total < 36864 && Date.now() < deadline) {
       const { value, done } = await reader.read().catch(() => ({ done: true }));
       if (done) break;
@@ -940,7 +947,8 @@ async function checkAudioUrl(url, timeoutMs = 6000) {
 async function probeAudioSeconds(url, timeoutMs = 6000) {
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    // 取流期间夹到剩余预算（探测是辅助信息，不能把预算拖过去）
+    const timer = setTimeout(() => ctrl.abort(), budgetClamp(timeoutMs));
     const res = await fetch(url, {
       method: "HEAD",
       headers: { "User-Agent": uaDesktop() },
@@ -5916,6 +5924,12 @@ export function setSetting() {
  * 返回可播放的本地地址；失败返回 null。
  */
 async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders = null) {
+  /* 预算已经耗尽就别起进程了 —— 起了也等不到 "Input #0"，
+     只会留下一个要多活几十秒才被杀的 ffmpeg（见「取流预算」段）。 */
+  if (budgetLeft() <= 0) {
+    trace("✗ 预算耗尽，不启 ffmpeg");
+    return null;
+  }
   let spawn;
   try {
     spawn = host && host.spawn;
@@ -6014,6 +6028,9 @@ async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders
   } catch {}
 
   SERVING.push(proc);
+  /* 登记到本次取流的根预算：45 秒到点时 budget.cancel() 只杀自己起的进程，
+     不会误伤别的取流（所以不能直接调 stopServing()）。 */
+  budgetTrack(proc);
   let stopped = false;
   let timer = null;
 
@@ -6059,7 +6076,9 @@ async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders
   };
 
   // ffmpeg 打印 "Input #0" 时端口就已经开好了，再等一小会儿让 listen 起来
-  const until = Date.now() + 30000;
+  /* 等就绪也吃同一份预算：不能出现「预算只剩 3 秒还傻等 30 秒」——
+     预算不够时这一轮直接不转，立刻返回 null 把控制权交给下一级兜底。 */
+  const until = Date.now() + Math.min(30000, budgetLeft());
   let sawInput = false;
   while (Date.now() < until) {
     if (errText().indexOf("Input #0") >= 0) {
@@ -6175,8 +6194,10 @@ async function retryOtherYoutubeUpload(currentId, err) {
 /** 带超时的 fetch。⚠️ 网易云 outer 一卡就会永远等下去，
     直到 MyGo 的 30 秒超时把整个插件进程干掉，表现就是「无法播放」。 */
 async function fetchTimeout(url, opts = {}, ms = 8000) {
+  // 取流期间夹到剩余预算；耗尽则不发请求（见「取流预算」段）
+  assertBudget("fetchTimeout");
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), ms);
+  const timer = setTimeout(() => ctrl.abort(), budgetClamp(ms));
   try {
     return await fetch(url, { ...opts, signal: ctrl.signal });
   } finally {
@@ -6423,6 +6444,119 @@ function trace(step, extra) {
   } catch {}
 }
 
+/* ============================================================
+ * 取流预算（stream budget）
+ * ------------------------------------------------------------
+ * 现象：点歌后等 45 秒收到「这首歌暂时找不到能播的音源」，但其实有可用音源。
+ *
+ * 根因：那 45 秒原来只是 stream() 外面一层 Promise.race 的**一次性闸门** ——
+ *       它既不夹紧单个请求的 timeout，也拦不住「预算用完后继续发新请求」。
+ *       于是 45 秒被第一级 tryMainlandByName 独吞：
+ *         关键词 ≤2 × 网易云 5 候选 × [GET 8s + HEAD 5s + 探测 6s]
+ *                  + 酷我 5 候选 × 2 格式 × [取流 20s + 探测 6s]
+ *       = 最多 30 次串行往返，全部算得进这 45 秒。
+ *       等它跑完，真正能出 mp3 的 ffmpeg 路径一次都轮不到。
+ *
+ * 做法：把「45 秒」从一次性闸门改成**跨请求共享的预算对象**。
+ *   ① 每个网络原语的 timeout 都夹到「剩余预算」（budgetClamp）
+ *      → 单个请求不可能跑过 deadline；
+ *   ② 预算耗尽时原语**直接抛错、不发请求**（assertBudget）
+ *      → 上层候选循环瞬间跑完，控制权交回下一级兜底，而不是「再来 20 秒」；
+ *   ③ 每一级兜底只能花掉自己那一段（withBudget，见 CROSS_PLATFORM_BUDGET_MS）
+ *      → 第一级再也不能独吞全部预算；
+ *   ④ 45 秒到点时 cancel() 掉本次取流自己起的 ffmpeg 进程
+ *      （原来是只 reject 不 cancel，进程还会再活 45 秒）。
+ *
+ * 作用域用栈：只有 stream() 执行期间栈里才有预算；搜索/播客/首页这些
+ * 调用拿到的 budgetLeft() 是 Infinity，行为与改动前完全一致。
+ *
+ * ⚠️ 已知边界：预算是「栈顶生效」，不是每请求一个上下文。MyGo 播放是单路串行的，
+ *    两次 stream() 真并发时后进的那个会拿到栈顶预算。要彻底隔离得把 budget
+ *    当参数穿透到每个 fetch —— 那是 40 多个调用点的改动，不在本次范围。
+ * ============================================================ */
+const BUDGET_STACK = [];
+
+/** 当前活动预算；没有就返回 null（= 不夹紧、不拦请求） */
+function currentBudget() {
+  return BUDGET_STACK.length ? BUDGET_STACK[BUDGET_STACK.length - 1] : null;
+}
+
+/** 剩余预算毫秒；无预算时 Infinity（等价于「不夹」） */
+function budgetLeft() {
+  const b = currentBudget();
+  return b ? b.remaining() : Infinity;
+}
+
+/** 把单个请求的 timeout 夹到剩余预算。不抛错，兜底 1ms（预算耗尽 → 立刻 abort）。 */
+function budgetClamp(ms) {
+  const n = Number(ms) || 0;
+  return Math.max(1, Math.min(n, budgetLeft()));
+}
+
+/** 预算耗尽 → 抛错。这是「不再发新请求」这条铁律的落点。 */
+function assertBudget(tag) {
+  if (budgetLeft() <= 0) throw new Error("取流预算已耗尽，不再发起新请求" + (tag ? "：" + tag : ""));
+}
+
+/** 建一个预算。parent 存在时继承 root，好让顶层 cancel() 能杀到子段的进程。 */
+function makeBudget(totalMs, parent) {
+  const b = {
+    totalMs,
+    deadline: Date.now() + totalMs,
+    procs: [], // 本次取流起的 ffmpeg 进程
+    remaining() {
+      const r = this.deadline - Date.now();
+      return r > 0 ? r : 0;
+    },
+    expired() {
+      return Date.now() >= this.deadline;
+    },
+    track(proc) {
+      if (proc) this.procs.push(proc);
+    },
+    /* 杀本次取流自己起的进程。
+       不调 stopServing() —— 那会把别的取流（另一首歌/播客）也一起杀掉。 */
+    cancel() {
+      for (const p of this.procs.splice(0)) {
+        try {
+          if (p && p.kill) p.kill();
+        } catch {}
+      }
+    },
+  };
+  b.root = parent ? parent.root : b;
+  return b;
+}
+
+/** 把 fn 限制在 ms 毫秒的**子预算**里跑（不能超过父预算的剩余量）。
+    子段耗尽后，fn 里的请求会快速失败，父预算剩下的时间留给下一级兜底。 */
+async function withBudget(ms, fn) {
+  const parent = currentBudget();
+  const b = makeBudget(parent ? Math.min(ms, parent.remaining()) : ms, parent);
+  BUDGET_STACK.push(b);
+  try {
+    return await fn();
+  } finally {
+    const at = BUDGET_STACK.lastIndexOf(b);
+    if (at >= 0) BUDGET_STACK.splice(at, 1);
+  }
+}
+
+/** 把进程登记到**根**预算，45 秒到点时才杀得到 */
+function budgetTrack(proc) {
+  const b = currentBudget();
+  if (!b || !proc) return;
+  b.root.track(proc);
+}
+
+/* 「跨平台同名曲」这一级最多花多少毫秒（从 45 秒总预算里切出来的一段）。
+   定 12 秒的依据：它的常见命中路径是「第一个关键词 → 第一个候选 → GET 重定向
+   拿到 CDN 直链 → 探测头 8KB」，实测 1~2 秒就回来了；
+   12 秒足够覆盖正常情况，同时给后面的 ffmpeg 兜底留出 33 秒 ——
+   而 ffmpeg 起流 + 等 "Input #0" 本身就允许等 30 秒，33 秒刚好装得下。
+   30 次串行往返的极端情况会被这 12 秒截断，而不是把总预算吃干净。 */
+const CROSS_PLATFORM_BUDGET_MS = 12000;
+
 export async function stream({ id, quality }) {
   /* 【整体硬超时兜底】
      ⚠️⚠️ 实测（2026-11-08）：某些直播源（蜻蜓 qtfm.cn 等）在 DNS/TCP 阶段直接挂住，
@@ -6430,14 +6564,36 @@ export async function stream({ id, quality }) {
         没有总超时的话，MyGo 点一首歌就永远转圈，测试脚本也会跑 4 分钟无输出。
         这里用 Promise.race 给整个取流过程套一个 45 秒上限 ——
         不管里面卡在哪一层，到点就抛「暂时找不到能播的音源」，让 UI 能报错而不是卡死。
-     45 秒的理由：慢网下 ffmpeg 拉流 + 转码确实要等，30 秒会误杀正常慢请求。 */
+     45 秒的理由：慢网下 ffmpeg 拉流 + 转码确实要等，30 秒会误杀正常慢请求。
+     ⚠️ 这个 race 现在只是**最后一道保险**，真正的节制靠下面那个预算对象：
+        单请求 timeout 被夹到剩余预算、预算耗尽不再发请求、每一级只能花自己那段。
+     ⚠️ 到点时先 budget.cancel() 再 reject —— 原来只 reject 不 cancel，
+        底层 ffmpeg 进程还能再活 45 秒（用户已经看到报错了，进程还在拉流）。 */
   const STREAM_TIMEOUT_MS = 45000;
+  const budget = makeBudget(STREAM_TIMEOUT_MS);
   let timer = null;
+  let timedOut = false;
+  BUDGET_STACK.push(budget);
+  const inner = _streamInner({ id, quality });
+  /* 收尾：绝不 await —— 给用户的报错不能被收尾拖住。
+     ⚠️ race 已经 reject 时 _streamInner 可能还在跑、甚至刚好在起 ffmpeg。
+        那时预算已经 cancel 过一轮，得等它真正落定再补杀一次，
+        否则会留下一个没人管的孤儿进程（这正是原来「再活 45 秒」的另一种形态）。 */
+  const finish = () => {
+    if (timedOut) budget.cancel();
+    const at = BUDGET_STACK.lastIndexOf(budget);
+    if (at >= 0) BUDGET_STACK.splice(at, 1);
+  };
+  inner.then(finish, finish);
   try {
     return await Promise.race([
-      _streamInner({ id, quality }),
+      inner,
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(fail("unavailable", "这首歌暂时找不到能播的音源")), STREAM_TIMEOUT_MS);
+        timer = setTimeout(() => {
+          timedOut = true;
+          budget.cancel(); // 先杀本次取流起的进程，再报错
+          reject(fail("unavailable", "这首歌暂时找不到能播的音源"));
+        }, STREAM_TIMEOUT_MS);
       }),
     ]);
   } finally {
@@ -6461,7 +6617,12 @@ async function _streamInner({ id, quality }) {
     // ① 跨平台同名曲
     if (meta && meta.name) {
       trace("① 试跨平台同名曲", meta.name);
-      const cross = await tryMainlandByName(meta.name, meta.artist);
+      /* ⚠️ 这一级只能花 CROSS_PLATFORM_BUDGET_MS（12 秒）。
+         它内部最多 30 次串行往返，不设子预算就会把 45 秒全吃掉，
+         后面的 ffmpeg 兜底一次都轮不到（见「取流预算」段）。 */
+      const cross = await withBudget(CROSS_PLATFORM_BUDGET_MS, () =>
+        tryMainlandByName(meta.name, meta.artist)
+      );
       if (cross) {
         trace("① 跨平台成功", cross.url);
         return cross;
@@ -6527,7 +6688,10 @@ async function _streamInner({ id, quality }) {
     // ① 跨平台同名曲（B 站搬运号音质参差，内地平台有正版就优先用）
     if (meta && meta.name) {
       trace("① B站试跨平台", meta.name);
-      const cross = await tryMainlandByName(meta.name, meta.artist);
+      // 同样只给 12 秒，理由见 YouTube 分支和「取流预算」段
+      const cross = await withBudget(CROSS_PLATFORM_BUDGET_MS, () =>
+        tryMainlandByName(meta.name, meta.artist)
+      );
       if (cross) {
         trace("① B站跨平台成功", cross.url);
         return cross;
