@@ -7153,11 +7153,36 @@ function playableOnly(list) {
   return out.length >= 6 ? out : list || [];
 }
 
+/* 「同一首歌」的识别键：归一化标题 + 主歌手。
+   多平台混排时一首歌会从两个热歌单各来一条，跨平台兜底再补一条 YouTube/B站/酷我，
+   不合并的话歌单里就是「玫瑰的花季」连着两三条。
+   ⚠️ 跨平台补的条目用**种子曲目**的键（_songKey），因为 YouTube 那条标题是
+      「歌手 - 歌名『歌词』」，跟原曲标题对不上，按标题算会漏掉。 */
+function songKeyOf(t) {
+  const artist = (t && t.artists && t.artists[0] && t.artists[0].name) || "";
+  const title = normTitle((t && t.name) || "").replace(/[^0-9a-z\u4e00-\u9fa5]/g, "");
+  const who = cleanArtistName(artist).toLowerCase().replace(/[^0-9a-z\u4e00-\u9fa5]/g, "");
+  return title + "|" + who;
+}
+
+function dedupeSongs(list) {
+  const seen = new Set();
+  const out = [];
+  for (const t of list || []) {
+    if (!t) continue;
+    const key = t._songKey || songKeyOf(t);
+    if (key !== "|" && seen.has(key)) continue;
+    if (key !== "|") seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
 /* ⚠️ 缓存结构版本号。
    只要改了 snapshot()/unsnapshot() 的字段，就把这个数字 +1——
    旧版缓存的 key 不一样，自动失效，不会再把缺字段的旧数据读回来。
    （踩过：加了 fee 字段但旧缓存没有，导致 VIP 歌过滤失效、点播放全报错。） */
-const CACHE_VER = 2;
+const CACHE_VER = 3;
 
 async function todayMix() {
   const cacheKey = "mix:v" + CACHE_VER + ":" + todayKey();
@@ -7238,6 +7263,7 @@ async function todayMix() {
         artwork: ytHit.artwork || "",
         duration: parseDur(ytHit.durationText) || seed.duration,
         provider: "youtube",
+        _songKey: songKeyOf(seed),
       });
     // B站：取标题含歌名的那条
     const biHit = (bi || []).find((t) => normTitle(t.title).indexOf(normTitle(name)) >= 0);
@@ -7250,6 +7276,7 @@ async function todayMix() {
         artwork: biHit.pic || "",
         duration: parseDur(biHit.duration) || seed.duration,
         provider: "bilibili",
+        _songKey: songKeyOf(seed),
       });
     // 酷我：歌名对得上就要
     const kwHit = (kw2 || []).find((t) => normTitle(t.title).indexOf(normTitle(name)) >= 0);
@@ -7262,15 +7289,20 @@ async function todayMix() {
         artwork: kwHit.artwork || "",
         duration: kwHit.duration || seed.duration,
         provider: "kuwo",
+        _songKey: songKeyOf(seed),
       });
   }
   // 把外部源的歌插进候选池（占四成左右，不让它们全占）
   for (const t of extra.slice(0, 12)) picked.push(t);
 
+  /* 同一首歌会从两个热歌单各来一条、跨平台再补一条。必须先去重：
+     「同歌手最多 2 首」正好会把两条重复都放过去，结果歌单里一首歌占两三行。 */
+  const poolAll = dedupeSongs(picked);
+
   // 同歌手最多 2 首
   const byArtist = new Map();
   const kept = [];
-  for (const t of shuffleWith(picked, rnd)) {
+  for (const t of shuffleWith(poolAll, rnd)) {
     // 剔掉明显是翻唱/伴奏的（标题里写着 cover/翻唱）
     if (/cover|翻唱|翻自|伴奏|卡拉\s*ok|karaoke/i.test(String(t.name || ""))) continue;
     const a = ((t.artists && t.artists[0] && t.artists[0].name) || "").toLowerCase();
@@ -7331,7 +7363,7 @@ async function catMix(c, slot = 0) {
       for (const t of d.tracks) picked.push(t);
     } catch {}
   }
-  if (picked.length < 6) return playableOnly(picked);
+  if (picked.length < 6) return dedupeSongs(playableOnly(picked));
 
   // 抽 3 首当种子，去其他平台找同歌
   const seeds = shuffleWith(picked, rnd).slice(0, 3);
@@ -7374,6 +7406,7 @@ async function catMix(c, slot = 0) {
         artwork: ytHit.artwork || "",
         duration: parseDur(ytHit.durationText) || seed.duration,
         provider: "youtube",
+        _songKey: songKeyOf(seed),
       });
     const biHit = (bi || []).find((t) => normTitle(t.title).indexOf(normTitle(name)) >= 0);
     if (biHit)
@@ -7385,6 +7418,7 @@ async function catMix(c, slot = 0) {
         artwork: biHit.pic || "",
         duration: parseDur(biHit.duration) || seed.duration,
         provider: "bilibili",
+        _songKey: songKeyOf(seed),
       });
     const kwHit = (kw2 || []).find((t) => normTitle(t.title).indexOf(normTitle(name)) >= 0);
     if (kwHit)
@@ -7396,11 +7430,12 @@ async function catMix(c, slot = 0) {
         artwork: kwHit.artwork || "",
         duration: kwHit.duration || seed.duration,
         provider: "kuwo",
+        _songKey: songKeyOf(seed),
       });
   }
 
-  // 网易云原本的 + 其他平台的，混在一起
-  const pool = playableOnly(picked).concat(extra);
+  // 网易云原本的 + 其他平台的，混在一起；同一首歌只留一条
+  const pool = dedupeSongs(playableOnly(picked).concat(extra));
   const byArtist = new Map();
   const kept = [];
   for (const t of shuffleWith(pool, rnd)) {
@@ -7416,7 +7451,7 @@ async function catMix(c, slot = 0) {
      之前缓存的是未过滤的 16 首，首页卡片显示「16 首」，
      点进去 playlist() 再过滤一次只剩 8 首 —— 数量和实际对不上，
      用户以为丢歌了。现在两边看到的是同一份数据。 */
-  const base = kept.length >= 6 ? kept : playableOnly(picked).slice(0, 12);
+  const base = kept.length >= 6 ? kept : dedupeSongs(playableOnly(picked)).slice(0, 12);
   /* ⚠️ VIP 不删，只排在后面 —— 删了华语分类只剩 6 首（热歌一半是 VIP）。
      MyGo 播 VIP 歌会走 YouTube 兜底，能出声，没必要剔掉。
      只剔真正播不了的：下架（st<0）、有声书、歌词版/翻唱版本。 */
