@@ -35,6 +35,18 @@ const UA_POOL_MOBILE = [
 function pickUA(pool) {
   return pool[Math.floor(Math.random() * pool.length)];
 }
+
+/* ⚠️ 播客（喜马拉雅等）音频 CDN 会按 UA 放行，不是随机 UA 都能过。
+   实测 2026-12-21：同一条 jt.ximalaya.com m4a 链接，
+     Chrome 131 (Win / Mac) → 206；iPhone 17.7 Safari → 206
+     Chrome 130 / Edge 129 / Firefox 133 / Safari 18.1 / 裸 "Mozilla/5.0" → 403
+   原来这分支用 uaDesktop() 每次随机抽，抽到被拦的 UA 就整集播不了（时好时坏）。
+   改成固定从下面这份「已验证放行」的 UA 里依次试。 */
+const PODCAST_UAS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.7 Mobile/15E148 Safari/604.1",
+];
 /** 桌面 UA（网易云网页接口用） */
 function uaDesktop() {
   return pickUA(UA_POOL_DESKTOP);
@@ -6864,18 +6876,26 @@ async function _streamInner({ id, quality }) {
        所以：mp3 直连；m4a/aac/未知 → ffmpeg 实时转 mp3。 */
     const pathNoQuery = audio.toLowerCase().split("?")[0];
     const isMp3 = pathNoQuery.endsWith(".mp3") || pathNoQuery.endsWith(".mp3.m4a");
-    if (isMp3) return { url: audio, type: "mp3" };
+    const podHeaders = { "User-Agent": PODCAST_UAS[0] };
+    if (isMp3) return { url: audio, type: "mp3", headers: podHeaders };
     // 非 mp3（m4a/aac/ogg/flac/无扩展名）→ ffmpeg 转 mp3
-    try {
-      const served = await serveWithFfmpeg(audio, uaDesktop(), 128);
-      if (served) return { url: served.url, type: "mp3" };
-    } catch (e) {
-      trace("播客转码失败", String((e && e.message) || e).slice(0, 80));
+    /* ⚠️ 这里绝不能随机抽 UA（见文件头 PODCAST_UAS 注释）：
+       抽到被喜马拉雅 CDN 拦的 UA，ffmpeg 只会拿到 403 秒退，
+       兜底退化成直链 m4a 也播不了。改成按已验证放行的 UA 依次试。 */
+    for (let uaIdx = 0; uaIdx < PODCAST_UAS.length; uaIdx++) {
+      try {
+        const served = await serveWithFfmpeg(audio, PODCAST_UAS[uaIdx], 128);
+        if (served) return { url: served.url, type: "mp3" };
+        trace("播客转码失败", "UA#" + uaIdx + " 未就绪");
+      } catch (e) {
+        trace("播客转码失败", "UA#" + uaIdx + " " + String((e && e.message) || e).slice(0, 60));
+      }
+      if (budgetLeft() <= 0) break;
     }
     // 转码不可用（无 host.spawn 等）→ 退化成按扩展名交给播放器，至少有机会播
-    if (pathNoQuery.endsWith(".ogg")) return { url: audio, type: "ogg" };
-    if (pathNoQuery.endsWith(".flac")) return { url: audio, type: "flac" };
-    return { url: audio, type: "m4a" };
+    if (pathNoQuery.endsWith(".ogg")) return { url: audio, type: "ogg", headers: podHeaders };
+    if (pathNoQuery.endsWith(".flac")) return { url: audio, type: "flac", headers: podHeaders };
+    return { url: audio, type: "m4a", headers: podHeaders };
   }
 
   /* QQ —— RS02 前缀免登录可用，拿到的是标准 mp3，MyGo 直接能播。
