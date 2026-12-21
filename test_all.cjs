@@ -59,15 +59,24 @@ function realSpawn(exe, args) {
   const child = cpspawn(exe, args, { windowsHide: true });
   let err = "";
   let resolved = false;
+  let exitCode = 0;
   const waiters = [];
   child.stderr.on("data", (d) => (err = (err + String(d)).slice(-8000)));
   child.on("error", (e) => {
+    /* ⚠️ exe 不存在时 Node 是在异步 'error' 事件里报 ENOENT（cpspawn 本身不抛）。
+       以前这里把 Error 对象直接当 wait() 的返回值 resolve 出去，
+       errorOutput() 是空串 → 插件的 runOnce 判 spawnFailed=false →
+       「不存在的 ffmpeg」被当成「可用且支持 -request_size」，
+       缺文件全程静默，最后只剩「ffmpeg 提前退出（stderr 空）」→「找不到能播的音源」。
+       真机 MyGo（internal/plugin/host.go）是把 "spawn <exe> ENOENT" 放进
+       errorOutput、wait() 返回退出码 —— mock 按这个行为还原。 */
+    err = (err + "spawn " + exe + " " + (e.code || e.message || String(e))).slice(-8000);
     if (!resolved) {
       resolved = true;
-      waiters.forEach((r) => r(e));
+      exitCode = 1;
+      waiters.forEach((r) => r(exitCode));
     }
   });
-  let exitCode = 0;
   child.on("close", (code) => {
     /* ⚠️ 真 MyGo 的 proc.wait() **返回退出码**（host.go 里 rt.FromGo(code)）。
        这个 mock 以前一律 resolve(null)，导致「ffmpeg 参数不支持」这类

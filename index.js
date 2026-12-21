@@ -5570,8 +5570,22 @@ function runOnce(cmd, args, timeoutMs = 180000) {
            如果这时直接 ok:true，调用方就会把「不存在的文件」当成可用的，
            于是 ensureFfmpeg() 跳过下载、直接返回一个根本不存在的路径，
            后面转码时才炸。这里显式识别「进程压根没起来」的情况。 */
+        /* ⚠️ 有些宿主（含 test_all 的 realSpawn mock）在 exe 不存在时不是把
+           「spawn ... ENOENT」写进 errorOutput，而是把 Error 对象当 wait() 的返回值
+           resolve 出来。上面只认「数字 code + errorOutput 文本」，Error 对象被丢掉
+           → out 空 → spawnFailed=false → 判成「进程起来了」→ ffmpegSupports 返回
+           「支持 -request_size: 是」→ 缺 ffmpeg 全程静默，最后只剩
+           「ffmpeg 提前退出（stderr 空）」→ 用户看到「找不到能播的音源」。
+           这里把 Error 对象也按 spawn 失败算。 */
+        const waitErrObj = codeMaybe && typeof codeMaybe === "object" ? codeMaybe : null;
+        const waitErrText = waitErrObj
+          ? "spawn " + cmd + " " + (waitErrObj.code || waitErrObj.message || String(waitErrObj))
+          : "";
         const spawnFailed =
-          /ENOENT|no such file|not found|cannot find the file|不是内部或外部命令/i.test(out);
+          !!waitErrObj ||
+          /ENOENT|no such file|not found|cannot find the file|不是内部或外部命令/i.test(
+            out + " " + waitErrText
+          );
         /* ⚠️ exitCode 一定要带出来 —— MyGo 的 proc.wait() **返回退出码**
            （internal/plugin/host.go 里 `return rt.FromGo(code)`）。
            以前直接丢掉这个返回值，只能靠 stderr 猜成败，而
