@@ -140,7 +140,7 @@ function parseDur(s) {
 }
 
 // ------------------------- YouTube Music bootstrap（取 innertube key + visitorData） -------------------------
-async function ytBoot() {
+async function ytBoot(forceNew = false) {
   // key 从 www.youtube.com/sw.js 抓（仅 12KB，比整张 watch 页 500KB 快得多）
   async function getKey() {
     const { text } = await fetchText("https://www.youtube.com/sw.js", {
@@ -170,7 +170,10 @@ async function ytBoot() {
     return rc.visitorData;
   }
 
-  if (ytKey && ytVisitor && Date.now() - ytKeyAt < 60 * 60 * 1000)
+  /* ⚠️ forceNew=true 时忽略缓存，强制换一个新 visitorData。
+     见 ytStream 的「403 换 visitor」逻辑：YouTube 给同一 visitor 签发的
+     一整批 googlevideo URL 会整批同时失效，换 visitor 才有救。 */
+  if (!forceNew && ytKey && ytVisitor && Date.now() - ytKeyAt < 60 * 60 * 1000)
     return { key: ytKey, visitor: ytVisitor };
 
   const key = await getKey();
@@ -760,9 +763,77 @@ async function ytSearch(query) {
   return out;
 }
 
+
+/* ============================================================
+ * YouTube googlevideo URL 可用性预检（2026-12-21 加）
+ * ------------------------------------------------------------
+ * 现象：同一个视频、同一客户端、同一出口，innertube 返回的音频 URL
+ *       有时能拉（200）、有时 403，而且同一批 URL 是整批同生共死
+ *       （实测 5 条全 200 或 5 条全 403，从不混合）。
+ *
+ * 根因：URL 的有效性由签发它的 visitorData 决定。同一个 visitor 拿到的一批
+ *       URL 要么整批有效、要么整批被 CDN 拒绝。跟 UA、跟出口节点、跟 itag
+ *       都无关（实测：换 UA 仍 403；换 JP→US 出口仍 403；同批换 itag 仍同命）。
+ *
+ * 之前的表现：插件把 visitorData 缓存 60 分钟，缓存期内这批 URL 一直坏，
+ *   ffmpeg 拉流直接 403 秒退 → 「这首歌暂时找不到能播的音源」。
+ *   巡检里表现为「YT 晴天偶发取流失败」，其实是按小时为周期的整批失效。
+ *
+ * 做法：拿到 URL 后先做一次轻量预检（GET + Range，只取头几字节）。
+ *   · 200/206 → 放行，走原来的 ffmpeg 转码。
+ *   · 403 → 丢弃这批 URL，强制换一个新 visitorData 重取，最多 YT_URL_RETRY 次。
+ *     换 visitor 是唯一有效的手段（重试同一个 URL 必然还是 403）。
+ * ============================================================ */
+const YT_URL_RETRY = 3;
+
+/** 轻量验证一条 googlevideo URL 是否真的可拉（只取头 512 字节） */
+async function ytUrlAlive(url, ua) {
+  /* 预检也要吃预算：否则 3 轮重试各等 8s，会把 45 秒总预算白烧光。 */
+  try { assertBudget("ytUrlAlive"); } catch { return false; }
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), budgetClamp(8000));
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": ua || YT_VISIONOS.ua, Range: "bytes=0-511" },
+      signal: ctrl.signal,
+      redirect: "follow",
+    });
+    try { if (res.body) await res.body.cancel(); } catch {}
+    return res.status === 200 || res.status === 206;
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(to);
+  }
+}
+
 // YouTube Music 取流（VISIONOS client，无 1MB 配额限制）
 async function ytStream(videoId) {
-  const { key, visitor } = await ytBoot();
+  /* ⚠️ 整批 URL 换 visitor 重试（见上面 ytUrlAlive 的说明）。
+     forceNew=true 时 ytBoot 会重新签一个 visitorData。 */
+  let lastErr = null;
+  for (let attempt = 0; attempt < YT_URL_RETRY; attempt++) {
+    /* ⚠️ ytStreamOnce 可能抛异常（innertube 瞬时错误、playabilityStatus 非 OK 等）。
+       这里必须 catch 住继续下一轮 —— 否则一次瞬时错误就让整条重试白跑，
+       后面 2 次换 visitor 的机会全丢了。 */
+    let got = null;
+    try {
+      got = await ytStreamOnce(videoId, attempt > 0);
+    } catch (e) {
+      lastErr = e;
+      const m = String((e && e.message) || e).slice(0, 100);
+      console.log("[粽子] YT 取流异常（第 " + (attempt + 1) + " 次）: " + m);
+      continue;
+    }
+    if (got) return got;
+    console.log("[粽子] YT URL 不可用，换 visitor 重取（第 " + (attempt + 1) + " 次）");
+  }
+  throw lastErr ? lastErr : "yt: URL 多次不可用";
+}
+
+/** ytStream 的单次实现（forceNew=true 时强制换 visitorData） */
+async function ytStreamOnce(videoId, forceNew) {
+  const { key, visitor } = await ytBoot(forceNew);
   const url = "https://www.youtube.com/youtubei/v1/player?key=" + key + "&prettyPrint=false";
   const body = {
     context: {
@@ -848,6 +919,14 @@ async function ytStream(videoId) {
     }
   }
   if (!pick) pick = audios[0];
+
+  /* ⚠️ 预检：整批 URL 可能因为 visitorData 失效而全部 403。
+     先验一条，403 就让上层换 visitor 重取，别白跑一趟 ffmpeg。 */
+  if (!(await ytUrlAlive(pick.url, YT_VISIONOS.ua))) {
+    console.log("[粽子] YT URL 预检失败（403/不可拉），准备换 visitor");
+    return null;
+  }
+
   // webm → ogg（MyGo 的 EBML/Ogg 通道）；mp4 容器 → 也标 ogg 是错的，标 m4a 让 app 按内容探测
   const type = pick.mime.indexOf("webm") >= 0 ? "ogg" : "m4a";
   return { url: pick.url, type, bitrate: pick.bitrate };
