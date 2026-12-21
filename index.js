@@ -764,71 +764,51 @@ async function ytSearch(query) {
 }
 
 
-/* ============================================================
- * YouTube googlevideo URL 可用性预检（2026-12-21 加）
- * ------------------------------------------------------------
- * 现象：同一个视频、同一客户端、同一出口，innertube 返回的音频 URL
- *       有时能拉（200）、有时 403，而且同一批 URL 是整批同生共死
- *       （实测 5 条全 200 或 5 条全 403，从不混合）。
- *
- * 根因：URL 的有效性由签发它的 visitorData 决定。同一个 visitor 拿到的一批
- *       URL 要么整批有效、要么整批被 CDN 拒绝。跟 UA、跟出口节点、跟 itag
- *       都无关（实测：换 UA 仍 403；换 JP→US 出口仍 403；同批换 itag 仍同命）。
- *
- * 之前的表现：插件把 visitorData 缓存 60 分钟，缓存期内这批 URL 一直坏，
- *   ffmpeg 拉流直接 403 秒退 → 「这首歌暂时找不到能播的音源」。
- *   巡检里表现为「YT 晴天偶发取流失败」，其实是按小时为周期的整批失效。
- *
- * 做法：拿到 URL 后先做一次轻量预检（GET + Range，只取头几字节）。
- *   · 200/206 → 放行，走原来的 ffmpeg 转码。
- *   · 403 → 丢弃这批 URL，强制换一个新 visitorData 重取，最多 YT_URL_RETRY 次。
- *     换 visitor 是唯一有效的手段（重试同一个 URL 必然还是 403）。
- * ============================================================ */
-const YT_URL_RETRY = 3;
-
-/** 轻量验证一条 googlevideo URL 是否真的可拉（只取头 512 字节） */
-async function ytUrlAlive(url, ua) {
-  /* 预检也要吃预算：否则 3 轮重试各等 8s，会把 45 秒总预算白烧光。 */
-  try { assertBudget("ytUrlAlive"); } catch { return false; }
-  const ctrl = new AbortController();
-  const to = setTimeout(() => ctrl.abort(), budgetClamp(8000));
-  try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": ua || YT_VISIONOS.ua, Range: "bytes=0-511" },
-      signal: ctrl.signal,
-      redirect: "follow",
-    });
-    try { if (res.body) await res.body.cancel(); } catch {}
-    return res.status === 200 || res.status === 206;
-  } catch (e) {
-    return false;
-  } finally {
-    clearTimeout(to);
-  }
-}
 
 // YouTube Music 取流（VISIONOS client，无 1MB 配额限制）
 async function ytStream(videoId) {
   /* ⚠️ 整批 URL 换 visitor 重试（见上面 ytUrlAlive 的说明）。
      forceNew=true 时 ytBoot 会重新签一个 visitorData。 */
-  let lastErr = null;
-  for (let attempt = 0; attempt < YT_URL_RETRY; attempt++) {
-    /* ⚠️ ytStreamOnce 可能抛异常（innertube 瞬时错误、playabilityStatus 非 OK 等）。
-       这里必须 catch 住继续下一轮 —— 否则一次瞬时错误就让整条重试白跑，
-       后面 2 次换 visitor 的机会全丢了。 */
-    let got = null;
-    try {
-      got = await ytStreamOnce(videoId, attempt > 0);
-    } catch (e) {
-      lastErr = e;
-      const m = String((e && e.message) || e).slice(0, 100);
-      console.log("[粽子] YT 取流异常（第 " + (attempt + 1) + " 次）: " + m);
-      continue;
+  /* 重试不在这里做 —— 见 serveWithFfmpegRetry 的说明：
+     ffmpeg 才是那个会失败的一方，node 预检/重试对它没有判断力。 */
+  return await ytStreamOnce(videoId, false);
+}
+
+/**
+ * 取流 + 转码的组合包装：ffmpeg 失败时换 visitor 重取 URL 再试。
+ *
+ * ⚠️ 为什么需要（2026-12-21 实测）：
+ *   同一视频、同一出口，innertube 给出的 googlevideo URL 对 **node fetch 和 curl
+ *   都是 100% 可拉（206）**，但 **ffmpeg 有约 20-25% 的概率拉不到（403）**。
+ *   证据：30 轮同 URL 三栈对照，node=206×30、curl=206×30、ffmpeg FAIL×7。
+ *   ffmpeg 用 GnuTLS + 自己的 HTTP 实现（这个 gyan.dev essentials 构建还不支持
+ *   -http1.1），CDN 对它的请求指纹更严格。
+ *
+ *   失败是「这批 URL 对 ffmpeg 永久性失效」：同 URL 连续重试 4 次全 FAIL。
+ *   但**换一个新 visitorData 拿新 URL，立刻就恢复**（实测 4/4 自愈）。
+ *
+ * 所以策略是：ffmpeg 真跑，失败就换 visitor 拿新 URL 重来一轮。
+ */
+async function serveWithFfmpegRetry(sourceUrl, userAgent, bitRate, extraHeaders, retryOpts) {
+  const opts = retryOpts || {};
+  const maxTry = opts.maxTry || YT_FFMPEG_RETRY;
+  let url = sourceUrl;
+  for (let attempt = 0; attempt < maxTry; attempt++) {
+    const served = await serveWithFfmpeg(url, userAgent, bitRate, extraHeaders);
+    if (served) return served;
+    if (attempt + 1 >= maxTry) break;
+    if (opts.nextUrl) {
+      const fresh = await opts.nextUrl();
+      if (!fresh) break;
+      url = fresh;
+      console.log("[粽子] ffmpeg 拉流失败，换新 URL 重试（第 " + (attempt + 1) + " 次）");
+      trace("ffmpeg 失败 → 换新 URL 重试", url.slice(0, 80));
+    } else {
+      console.log("[粽子] ffmpeg 拉流失败，重试（第 " + (attempt + 1) + " 次）");
     }
-    if (got) return got;
-    console.log("[粽子] YT URL 不可用，换 visitor 重取（第 " + (attempt + 1) + " 次）");
+    if (budgetLeft() <= 0) break;
   }
-  throw lastErr ? lastErr : "yt: URL 多次不可用";
+  return null;
 }
 
 /** ytStream 的单次实现（forceNew=true 时强制换 visitorData） */
@@ -920,12 +900,10 @@ async function ytStreamOnce(videoId, forceNew) {
   }
   if (!pick) pick = audios[0];
 
-  /* ⚠️ 预检：整批 URL 可能因为 visitorData 失效而全部 403。
-     先验一条，403 就让上层换 visitor 重取，别白跑一趟 ffmpeg。 */
-  if (!(await ytUrlAlive(pick.url, YT_VISIONOS.ua))) {
-    console.log("[粽子] YT URL 预检失败（403/不可拉），准备换 visitor");
-    return null;
-  }
+  /* ⚠️ 这里不做「用 node 预检 URL」的检查 —— 实测（2026-12-21）同一条 URL
+     node fetch / curl 都是 100% 可拉（206），但 ffmpeg 有 20-25% 概率 403。
+     node 预检永远通过，对 ffmpeg 的失败毫无判断力，纯属多花一次请求。
+     真正的兜底在 serveWithFfmpegRetry：ffmpeg 真失败时换 visitor 拿新 URL 重试。 */
 
   // webm → ogg（MyGo 的 EBML/Ogg 通道）；mp4 容器 → 也标 ogg 是错的，标 m4a 让 app 按内容探测
   const type = pick.mime.indexOf("webm") >= 0 ? "ogg" : "m4a";
@@ -6284,7 +6262,15 @@ async function retryOtherYoutubeUpload(currentId, err) {
         const st = await ytStream(cand.id);
         if (!st || !st.url) continue;
         // YouTube 给的是 webm，MyGo 播不了，必须转码
-        const served = await serveWithFfmpeg(st.url, YT_ANDROID_UA, 128);
+        const served = await serveWithFfmpegRetry(st.url, YT_ANDROID_UA, 128, null, {
+      maxTry: 3,
+      nextUrl: async () => {
+        /* 换一个新 visitorData 拿新 URL —— 这是唯一有效的手段
+           （同 URL 重试必然还是 403，实测 4/4）。 */
+        const fresh = await ytStreamOnce(cand.id, true);
+        return fresh ? fresh.url : null;
+      },
+    });
         if (!served) continue;
         console.log("[粽子] YouTube 换源成功：" + candTitle.slice(0, 40));
         return { url: served.url, type: "mp3" };
@@ -6747,7 +6733,15 @@ async function _streamInner({ id, quality }) {
           return null;
         }
         trace("② 起 ffmpeg", st.url.slice(0, 60));
-        const served = await serveWithFfmpeg(st.url, YT_ANDROID_UA, 128);
+        const served = await serveWithFfmpegRetry(st.url, YT_ANDROID_UA, 128, null, {
+      maxTry: 3,
+      nextUrl: async () => {
+        /* 换一个新 visitorData 拿新 URL —— 这是唯一有效的手段
+           （同 URL 重试必然还是 403，实测 4/4）。 */
+        const fresh = await ytStreamOnce(videoId, true);
+        return fresh ? fresh.url : null;
+      },
+    });
         if (served) {
           trace("② ffmpeg 成功", served.url);
           return { url: served.url, type: "mp3" };
@@ -7104,7 +7098,15 @@ async function fallbackToYoutube(id) {
     /* ⚠️ 不能直接返回 YouTube 的原始链接 —— 那是 webm/Opus，
        MyGo 没有 EBML 解析器，播不了（报 mp3: is_pos was too big）。
        必须让 ffmpeg 转成 mp3 再从本地端口流出去。 */
-    const served = await serveWithFfmpeg(st.url, YT_ANDROID_UA, 128);
+    const served = await serveWithFfmpegRetry(st.url, YT_ANDROID_UA, 128, null, {
+      maxTry: 3,
+      nextUrl: async () => {
+        /* 换一个新 visitorData 拿新 URL —— 这是唯一有效的手段
+           （同 URL 重试必然还是 403，实测 4/4）。 */
+        const fresh = await ytStreamOnce(ranked[0].t.id, true);
+        return fresh ? fresh.url : null;
+      },
+    });
     if (served) {
       /* ⚠️ 兜底成功后把**实际选中的那个版本**写回元数据缓存。
          为什么：音频和歌词必须来自同一个版本。
