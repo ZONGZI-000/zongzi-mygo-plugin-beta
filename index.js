@@ -6037,7 +6037,7 @@ async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders
 
   /* 参数由函数生成，方便「去掉不支持的选项重试」——
      见下面 withRequestSize 的说明。 */
-  const buildArgs = (withRequestSize) => [
+  const buildArgs = (withRequestSize, withProxy = true) => [
     "-nostdin",
     "-hide_banner",
     "-nostats",
@@ -6067,7 +6067,7 @@ async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders
     ...(extraHeaders
       ? ["-headers", Object.entries(extraHeaders).map(([k, v]) => k + ": " + v + "\r\n").join("")]
       : []),
-    ...proxyArg(),
+    ...(withProxy ? proxyArg() : []),
     "-i", sourceUrl,
     "-vn",
     "-c:a", "libmp3lame",
@@ -6083,9 +6083,29 @@ async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders
      认 → 带上（YouTube 分段更好）；不认 → 直接不带，不会白撞一次。 */
   const useReqSize = await ffmpegSupports(exe, "request_size");
 
+  /* ffmpeg 的 stderr 兜底缓冲。
+     ⚠️ MyGo 的 host.spawn 只暴露 errorOutput()（tailWriter，只留 8KB），没有 .stderr 流；
+        但测试 mock / 别的宿主可能正好反过来（直接返回 ChildProcess）。
+        两边都接上 —— 否则「读不到输出」会被误报成「输出为空」，
+        排查时就会去修一个根本不存在的网络问题。 */
+  let stderrBuf = "";
+  const tapStderr = (p) => {
+    try {
+      if (p && p.stderr && typeof p.stderr.on === "function") {
+        p.stderr.on("data", (d) => {
+          stderrBuf = (stderrBuf + String(d)).slice(-8000);
+        });
+      }
+    } catch {}
+  };
+
+  /* 本次 ffmpeg 到底带不带 -http_proxy（403 换路重试要按这个反过来走） */
+  let usedProxy = proxyArg().length > 0;
+
   let proc;
   try {
     proc = spawn(exe, buildArgs(useReqSize));
+    tapStderr(proc);
     trace("ffmpeg 已启动", "pid=" + (proc && proc.pid) + " reqSize=" + useReqSize);
   } catch (e) {
     const msg = String((e && e.message) || e);
@@ -6099,6 +6119,7 @@ async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders
         exe = dl;
         const useReqSize2 = await ffmpegSupports(exe, "request_size");
         proc = spawn(exe, buildArgs(useReqSize2));
+        tapStderr(proc);
         trace("ffmpeg 下载后启动", "pid=" + (proc && proc.pid));
       }
     } catch (e2) {
@@ -6151,10 +6172,13 @@ async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders
         把 "Input #0" 挤出窗口，导致永远等不到。
         warning 级别下 stderr 基本为空，8KB 足够装下那一行。 */
   const errText = () => {
+    /* 两边都读：宿主给 errorOutput() 就用它，宿主给 .stderr 流就用缓冲里的。
+       空的 errorOutput() 不代表 ffmpeg 没输出。 */
     try {
-      return proc.errorOutput ? String(proc.errorOutput() || "") : "";
+      const a = proc && proc.errorOutput ? String(proc.errorOutput() || "") : "";
+      return stderrBuf ? stderrBuf + "\n" + a : a;
     } catch {
-      return "";
+      return stderrBuf;
     }
   };
 
@@ -6178,9 +6202,57 @@ async function serveWithFfmpeg(sourceUrl, userAgent, bitRate = 128, extraHeaders
     await sleep(50);
   }
 
+  /* ============================================================
+   * 403 换路重试 —— 「fetch 能拿到 206，ffmpeg 却 403」的根因
+   * ------------------------------------------------------------
+   * googlevideo / bilivideo 的直链都是**按出口 IP 签发**的：
+   *   · YouTube 把 ip=xxx 写进 URL
+   *   · B 站用 uparams / upsig / uipk
+   * 而本插件里「签发 URL」和「消费 URL」走的是**两条不同的网络路径**：
+   *   · 签发：Node 的 fetch，不认代理设置 → 走**直连**出口
+   *   · 消费：ffmpeg -http_proxy → 走**代理**出口
+   * 只要这两个 IP 不一样，ffmpeg 就 100% 403，而 fetch 一切正常。
+   *
+   * 自愈方向只有「代理 → 直连」：直连出口就是签发时用的那个出口，必然对得上。
+   * 反过来不做（用户明确把代理关掉时，不去偷偷给他加代理，那是违背设置）。
+   * ============================================================ */
+  if (!sawInput && usedProxy && budgetLeft() > 1500 && /403|401|Forbidden|Unauthorized/i.test(errText())) {
+    /* ⚠️ 不要在这里断言「就是 IP 不一致」——403 也可能是 CDN 直接拒了这个出口。
+       这里只陈述事实：被 403 了、换条路再试。 */
+    const tail403 = errText().trim().split("\n").filter(Boolean).pop() || "";
+    trace("⚠ ffmpeg 403，改直连重试", tail403.slice(0, 120));
+    console.log("[粽子] ffmpeg 403（代理出口被拒），改走直连重试");
+    try {
+      if (proc && proc.kill) proc.kill();
+    } catch {}
+    stopped = false;
+    stderrBuf = "";
+    usedProxy = false;
+    try {
+      proc = spawn(exe, buildArgs(useReqSize, false));
+      tapStderr(proc);
+      SERVING.push(proc);
+      budgetTrack(proc);
+      watchProc(proc);
+      armTimer(proc);
+      /* 直连要么立刻 403、要么立刻通，给 12 秒够了，别把预算吃光 */
+      const until2 = Date.now() + Math.min(12000, budgetLeft());
+      while (Date.now() < until2) {
+        if (errText().indexOf("Input #0") >= 0) {
+          sawInput = true;
+          break;
+        }
+        if (stopped) break;
+        await sleep(50);
+      }
+    } catch (e) {
+      trace("✗ 直连重试启动失败", String((e && e.message) || e).slice(0, 120));
+    }
+  }
+
   if (!sawInput) {
     try {
-      if (proc.kill) proc.kill();
+      if (proc && proc.kill) proc.kill();
     } catch {}
     const tail = errText().trim().split("\n").filter(Boolean).pop() || "";
     trace("✗ ffmpeg 30s 无 Input#0", tail || "(stderr 空)");
